@@ -1,0 +1,837 @@
+"""
+Player 2025 — Protótipo em Python
+----------------------------------
+
+Este arquivo cria um player de música (MP3/FLAC/etc.) com foco em:
+- Integração híbrida (local + ganchos para streaming via conectores)
+- IA simples para organização (BPM, humor aproximado) e playlists inteligentes
+- Modo nostalgia (skin clássica) e modo moderno (skin minimalista)
+- Ferramentas criativas (crossfade/auto-mix, visualizador reimaginado)
+- Marketplace de skins e plugins (arquitetura de plugins com hot-reload)
+- Comunidade local (feed offline de posts/comentários) e "colecionáveis" de skins (sem cripto)
+- Offline-first, leve e extensível
+
+Dependências sugeridas (pip):
+    pip install PySide6 python-vlc mutagen librosa soundfile numpy
+
+Observações:
+- O módulo spotify/Apple/YouTube não toca streaming diretamente (APIs oficiais não oferecem raw audio). Os conectores aqui
+  expõem *links/controladores* ou integração via aplicativos/SDKs quando o usuário tiver credenciais e módulos instalados.
+- O crossfade é implementado com 2 players VLC rodando em paralelo e ajuste gradual de volume.
+- O visualizador aqui é baseado em análise prévia da faixa (librosa) + animação; para sincronização perfeita, implemente um
+  audio callback do VLC ou um capturador WASAPI loopback (avançado).
+
+from __future__ import annotations
+
+import os
+import sys
+import json
+import math
+import time
+import glob
+import zipfile
+import shutil
+import random
+import threading
+
+from dataclasses import dataclass, field
+from typing import List, Optional, Dict, Callable
+
+
+from PySide6 import QtCore, QtGui, QtWidgets
+import vlc  # python-vlc
+from mutagen import File as MutaFile
+
+# Opcional/IA (tente importar; se não houver, funcionalidades ficam reduzidas)
+try:
+    import librosa
+    import numpy as np
+except Exception:
+    librosa = None
+    np = None
+
+APP_NAME = "Winamp 2025 Proto"
+APP_DIR = os.path.join(os.path.expanduser("~"), ".winamp2025")
+LIB_DB = os.path.join(APP_DIR, "library.json")
+COMMUNITY_DB = os.path.join(APP_DIR, "community.json")
+COLLECTIBLES_DB = os.path.join(APP_DIR, "collectibles.json")
+PLUGINS_DIR = os.path.join(APP_DIR, "plugins")
+SKINS_DIR = os.path.join(APP_DIR, "skins")
+
+os.makedirs(APP_DIR, exist_ok=True)
+os.makedirs(PLUGINS_DIR, exist_ok=True)
+os.makedirs(SKINS_DIR, exist_ok=True)
+
+# ---------------------------
+# Modelo de dados
+# ---------------------------
+@dataclass
+class Track:
+    path: str
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    duration: float = 0.0
+    bpm: Optional[float] = None
+    mood: Optional[str] = None
+    year: Optional[int] = None
+
+# ---------------------------
+# Biblioteca local
+# ---------------------------
+class LibraryManager:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self.tracks: List[Track] = []
+        self._load()
+
+    def _load(self):
+        if os.path.exists(self.db_path):
+            try:
+                data = json.load(open(self.db_path, "r", encoding="utf-8"))
+                self.tracks = [Track(**t) for t in data.get("tracks", [])]
+            except Exception:
+                self.tracks = []
+        else:
+            self.tracks = []
+
+    def save(self):
+        json.dump({"tracks": [t.__dict__ for t in self.tracks]}, open(self.db_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+    def scan_folder(self, folder: str, exts=(".mp3", ".flac", ".wav", ".m4a")):
+        files = []
+        for ext in exts:
+            files += glob.glob(os.path.join(folder, f"**/*{ext}"), recursive=True)
+        added = 0
+        for f in files:
+            if any(t.path == f for t in self.tracks):
+                continue
+            meta = self._read_tags(f)
+            self.tracks.append(meta)
+            added += 1
+        if added:
+            self.save()
+        return added
+
+    def _read_tags(self, path: str) -> Track:
+        t = Track(path=path)
+        try:
+            mf = MutaFile(path, easy=True)
+            if mf is not None and mf.tags is not None:
+                t.title = ", ".join(mf.tags.get("title", [os.path.basename(path)])) or os.path.basename(path)
+                t.artist = ", ".join(mf.tags.get("artist", [""]))
+                t.album = ", ".join(mf.tags.get("album", [""]))
+                date = ", ".join(mf.tags.get("date", mf.tags.get("year", [""])))
+                try:
+                    if date:
+                        t.year = int(str(date)[:4])
+                except Exception:
+                    pass
+            else:
+                t.title = os.path.basename(path)
+        except Exception:
+            t.title = os.path.basename(path)
+        # Duração aproximada (librosa se disponível)
+        try:
+            if librosa:
+                y, sr = librosa.load(path, mono=True, duration=90)
+                t.duration = float(len(y)/sr)
+            else:
+                t.duration = 0.0
+        except Exception:
+            t.duration = 0.0
+        return t
+
+    # IA: analisa BPM e sugere "humor" simples baseado em tempo e energia
+    def analyze_track_ai(self, track: Track):
+        if track.bpm is not None and track.mood is not None:
+            return track
+        if not librosa:
+            return track
+        try:
+            y, sr = librosa.load(track.path, mono=True)
+            tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+            track.bpm = float(tempo)
+            # Energia aproximada
+            rms = float(np.mean(librosa.feature.rms(y=y))) if np is not None else 0.1
+            mood = "calmo"
+            if track.bpm and track.bpm >= 140 or rms > 0.15:
+                mood = "energetico"
+            elif track.bpm and 100 <= track.bpm < 140:
+                mood = "animado"
+            track.mood = mood
+            self.save()
+        except Exception:
+            pass
+        return track
+
+    def smart_playlist(self, *, bpm_min=None, bpm_max=None, mood=None, year_min=None, year_max=None) -> List[Track]:
+        res = []
+        for t in self.tracks:
+            ok = True
+            if bpm_min is not None or bpm_max is not None:
+                if t.bpm is None:
+                    t = self.analyze_track_ai(t)
+                if t.bpm is None:
+                    ok = False
+                else:
+                    if bpm_min is not None and t.bpm < bpm_min:
+                        ok = False
+                    if bpm_max is not None and t.bpm > bpm_max:
+                        ok = False
+            if mood is not None:
+                if t.mood is None:
+                    t = self.analyze_track_ai(t)
+                if t.mood != mood:
+                    ok = False
+            if year_min is not None and (t.year or 0) < year_min:
+                ok = False
+            if year_max is not None and (t.year or 9999) > year_max:
+                ok = False
+            if ok:
+                res.append(t)
+        return res
+
+# ---------------------------
+# Conectores de Streaming (stubs)
+# ---------------------------
+class StreamingConnector(QtCore.QObject):
+    nameChanged = QtCore.Signal(str)
+
+    def __init__(self, name: str):
+        super().__init__()
+        self._name = name
+
+    @property
+    def name(self):
+        return self._name
+
+    def authenticate(self):
+        # TODO: Implementar OAuth quando SDK estiver disponível
+        pass
+
+    def search(self, query: str) -> List[Dict]:
+        # Retorna resultados simulados; substitua por API oficial
+        return [{"title": f"Resultado de '{query}' em {self._name}", "playable": False}]
+
+    def get_stream_url(self, track_id: str) -> Optional[str]:
+        # APIs oficiais geralmente não fornecem URL raw
+        return None
+
+class SpotifyConnector(StreamingConnector):
+    def __init__(self):
+        super().__init__("Spotify")
+
+class YouTubeMusicConnector(StreamingConnector):
+    def __init__(self):
+        super().__init__("YouTube Music")
+
+class AppleMusicConnector(StreamingConnector):
+    def __init__(self):
+        super().__init__("Apple Music")
+
+# ---------------------------
+# Audio Engine com Crossfade/AutoMix
+# ---------------------------
+class CrossfadePlayer(QtCore.QObject):
+    positionChanged = QtCore.Signal(float)
+    stateChanged = QtCore.Signal(str)
+    trackChanged = QtCore.Signal(Track)
+
+    def __init__(self):
+        super().__init__()
+        self.instance = vlc.Instance()
+        self.player_a = self.instance.media_player_new()
+        self.player_b = self.instance.media_player_new()
+        self.current: Optional[Track] = None
+        self.next_up: Optional[Track] = None
+        self.active = "A"  # qual player está ativo
+        self.timer = QtCore.QTimer()
+        self.timer.setInterval(200)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start()
+        self.crossfade_sec = 6.0
+        self.auto_dj = True
+        self.queue: List[Track] = []
+
+    def set_crossfade(self, seconds: float):
+        self.crossfade_sec = max(0.0, float(seconds))
+
+    def load(self, track: Track):
+        self.queue = [track]
+        self._play_next(force=True)
+
+    def enqueue(self, tracks: List[Track]):
+        self.queue += tracks
+        if self.current is None:
+            self._play_next(force=True)
+
+    def play(self):
+        self._active_player().play()
+        self.stateChanged.emit("playing")
+
+    def pause(self):
+        self._active_player().pause()
+        self.stateChanged.emit("paused")
+
+    def stop(self):
+        self.player_a.stop(); self.player_b.stop()
+        self.current = None
+        self.stateChanged.emit("stopped")
+
+    def seek(self, seconds: float):
+        p = self._active_player()
+        p.set_time(int(seconds * 1000))
+
+    def set_volume(self, vol: int):
+        vol = max(0, min(100, int(vol)))
+        self.player_a.audio_set_volume(vol)
+        self.player_b.audio_set_volume(vol)
+
+    def _active_player(self):
+        return self.player_a if self.active == "A" else self.player_b
+
+    def _inactive_player(self):
+        return self.player_b if self.active == "A" else self.player_a
+
+    def _media_from_track(self, t: Track):
+        return self.instance.media_new(t.path)
+
+    def _play_next(self, force=False):
+        if not self.queue and not force:
+            return
+        if not self.queue:
+            return
+        next_track = self.queue.pop(0)
+        self.next_up = next_track
+        inactive = self._inactive_player()
+        inactive.set_media(self._media_from_track(next_track))
+        inactive.play()
+        # crossfade
+        if self.current is not None:
+            self._crossfade()
+        else:
+            self.active = "B" if self.active == "A" else "A"
+            self.current = next_track
+            self.trackChanged.emit(next_track)
+            self.stateChanged.emit("playing")
+
+    def _crossfade(self):
+        steps = 20
+        delay = self.crossfade_sec / steps if self.crossfade_sec > 0 else 0.01
+        active = self._active_player()
+        inactive = self._inactive_player()
+
+        def run():
+            for i in range(steps):
+                a = int(100 * (1 - (i+1)/steps))
+                b = int(100 * ((i+1)/steps))
+                active.audio_set_volume(a)
+                inactive.audio_set_volume(b)
+                time.sleep(delay)
+            # trocar ativo
+            active.pause()
+            self.active = "B" if self.active == "A" else "A"
+            self.current = self.next_up
+            self.trackChanged.emit(self.current)
+            self.stateChanged.emit("playing")
+        threading.Thread(target=run, daemon=True).start()
+
+    def _tick(self):
+        p = self._active_player()
+        try:
+            ms = p.get_time()
+            if ms is not None and ms >= 0:
+                self.positionChanged.emit(ms/1000.0)
+            # quando faltar X segundos, programa o próximo (auto-DJ)
+            if self.auto_dj and p.get_length() > 0:
+                remaining = (p.get_length() - p.get_time())/1000.0
+                if remaining < (self.crossfade_sec + 1.0) and self.queue:
+                    # evita agendar muitas vezes
+                    if self.next_up is None or self.next_up == self.current:
+                        self._play_next()
+        except Exception:
+            pass
+
+# ---------------------------
+# Visualizador simples (animação guiada por análise prévia)
+# ---------------------------
+class VisualizerWidget(QtWidgets.QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(120)
+        self.energy = [0.0]*32
+        self.timer = QtCore.QTimer(self)
+        self.timer.setInterval(50)
+        self.timer.timeout.connect(self._animate)
+        self.timer.start()
+
+    def _animate(self):
+        # efeito simples: decay + ruído leve
+        self.energy = [max(0.0, e*0.92 + random.random()*0.08) for e in self.energy]
+        self.update()
+
+    def boost(self):
+        # chamado quando troca de música
+        self.energy = [random.random() for _ in self.energy]
+
+    def paintEvent(self, e: QtGui.QPaintEvent):
+        p = QtGui.QPainter(self)
+        rect = self.rect()
+        w = rect.width()/len(self.energy)
+        for i, val in enumerate(self.energy):
+            h = int(val * rect.height())
+            bar = QtCore.QRectF(i*w, rect.height()-h, w*0.7, h)
+            p.fillRect(bar, QtGui.QColor(80, 180, 255, 220))
+
+# ---------------------------
+# Marketplace/Plugins
+# ---------------------------
+class PluginInterface:
+    
+    def on_load(self, app: 'MainWindow'): ...
+    def on_unload(self): ...
+
+class PluginManager:
+    def __init__(self, app: 'MainWindow', folder: str):
+        self.app = app
+        self.folder = folder
+        self.modules: Dict[str, object] = {}
+
+    def load_all(self):
+        sys.path.insert(0, self.folder)
+        for py in glob.glob(os.path.join(self.folder, "*.py")):
+            name = os.path.splitext(os.path.basename(py))[0]
+            self.load(name)
+
+    def load(self, name: str):
+        try:
+            if name in self.modules:
+                return
+            mod = __import__(name)
+            self.modules[name] = mod
+            if hasattr(mod, "Plugin"):
+                plugin = mod.Plugin()  # type: ignore
+                plugin.on_load(self.app)
+                self.app.status(f"Plugin carregado: {name}")
+        except Exception as e:
+            self.app.status(f"Falha ao carregar plugin {name}: {e}")
+
+    def unload(self, name: str):
+        mod = self.modules.get(name)
+        if not mod:
+            return
+        try:
+            if hasattr(mod, "Plugin"):
+                plugin = mod.Plugin()  # novo instance para chamar unload
+                plugin.on_unload()
+            del self.modules[name]
+        except Exception as e:
+            self.app.status(f"Erro descarregando plugin {name}: {e}")
+
+    def install_from_zip(self, zip_path: str):
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(self.folder)
+        self.load_all()
+
+# ---------------------------
+# Comunidade/Clubes offline (arquivo local)
+# ---------------------------
+class Community:
+    def __init__(self, db: str):
+        self.db = db
+        self._load()
+
+    def _load(self):
+        if os.path.exists(self.db):
+            self.data = json.load(open(self.db, "r", encoding="utf-8"))
+        else:
+            self.data = {"posts": []}
+
+    def save(self):
+        json.dump(self.data, open(self.db, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+    def post(self, author: str, text: str):
+        self.data["posts"].append({"author": author, "text": text, "ts": time.time()})
+        self.save()
+
+# ---------------------------
+# Skins (QSS) — clássico e moderno
+# ---------------------------
+CLASSIC_QSS = """
+from PySide6.QtWidgets import QApplication, QMainWindow, QPushButton, QVBoxLayout, QWidget, QLineEdit, QSlider, QListWidget
+
+MODERN_QSS = """
+/* Estilo global */
+QWidget { 
+    background: #0f1115; 
+    color: #d9e1ee; 
+    font-family: Inter, Segoe UI, Verdana; 
+    font-size: 14px;
+}
+
+/* Botões */
+QPushButton { 
+    background: #151a22; 
+    border: 1px solid #232a35; 
+    padding: 8px 12px; 
+    border-radius: 8px; 
+}
+QPushButton:hover { 
+    background: #1b2230; 
+}
+QPushButton:pressed { 
+    background: #10141c; 
+    border: 1px solid #7aa2f7;
+}
+
+/* Sliders */
+QSlider::groove:horizontal { 
+    height: 6px; 
+    background: #2a3342; 
+    border-radius: 3px; 
+}
+QSlider::handle:horizontal { 
+    width: 14px; 
+    background: #7aa2f7; 
+    margin: -6px 0; 
+    border-radius: 8px; 
+}
+
+/* Campos de texto e listas */
+QLineEdit, QListWidget, QTreeView { 
+    background: #0c0f14; 
+    border: 1px solid #232a35; 
+    border-radius: 6px; 
+    padding: 6px;
+}
+QLineEdit:focus { 
+    border: 1px solid #7aa2f7; 
+}
+"""
+# Exemplo de uso
+app = QApplication([])
+
+window = QMainWindow()
+central = QWidget()
+layout = QVBoxLayout()
+
+btn1 = QPushButton("Botão 1")
+btn2 = QPushButton("Botão 2")
+input_text = QLineEdit()
+slider = QSlider()
+list_widget = QListWidget()
+list_widget.addItems(["Item 1", "Item 2", "Item 3"])
+
+layout.addWidget(btn1)
+layout.addWidget(btn2)
+layout.addWidget(input_text)
+layout.addWidget(slider)
+layout.addWidget(list_widget)
+
+central.setLayout(layout)
+window.setCentralWidget(central)
+
+# aplica o estilo global
+app.setStyleSheet(MODERN_QSS)
+
+window.show()
+app.exec()
+
+# ---------------------------
+# Interface principal
+# ---------------------------
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1100, 700)
+
+        # Core
+        self.library = LibraryManager(LIB_DB)
+        self.community = Community(COMMUNITY_DB)
+        self.player = CrossfadePlayer()
+        self.plugins = PluginManager(self, PLUGINS_DIR)
+
+        # Conectores
+        self.connectors: List[StreamingConnector] = [
+            SpotifyConnector(), YouTubeMusicConnector(), AppleMusicConnector()
+        ]
+
+        # UI
+        self._build_ui()
+        self._connect_signals()
+        self.apply_skin("modern")
+
+        # Carrega plugins existentes
+        self.plugins.load_all()
+
+    # ------------- UI -------------
+    def _build_ui(self):
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        layout = QtWidgets.QVBoxLayout(central)
+
+        # Top: busca + botões
+        top = QtWidgets.QHBoxLayout()
+        self.search_edit = QtWidgets.QLineEdit()
+        self.search_edit.setPlaceholderText("Buscar na biblioteca ou conectores…")
+        self.btn_scan = QtWidgets.QPushButton("Adicionar Pasta…")
+        self.btn_skin = QtWidgets.QPushButton("Alternar Skin")
+        self.btn_plugins = QtWidgets.QPushButton("Instalar Plugin…")
+        top.addWidget(self.search_edit, 1)
+        top.addWidget(self.btn_scan)
+        top.addWidget(self.btn_skin)
+        top.addWidget(self.btn_plugins)
+        layout.addLayout(top)
+
+        # Centro: listas (biblioteca + resultados) e comunidade
+        splitter = QtWidgets.QSplitter()
+        splitter.setOrientation(QtCore.Qt.Horizontal)
+
+        # Biblioteca
+        left = QtWidgets.QWidget(); left_l = QtWidgets.QVBoxLayout(left)
+        self.library_list = QtWidgets.QListWidget()
+        self.library_list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        left_l.addWidget(QtWidgets.QLabel("Biblioteca"))
+        left_l.addWidget(self.library_list, 1)
+
+        # Resultados de conectores
+        mid = QtWidgets.QWidget(); mid_l = QtWidgets.QVBoxLayout(mid)
+        self.results_list = QtWidgets.QListWidget()
+        mid_l.addWidget(QtWidgets.QLabel("Resultados (Streaming/Local)"))
+        mid_l.addWidget(self.results_list, 1)
+
+        # Comunidade
+        right = QtWidgets.QWidget(); right_l = QtWidgets.QVBoxLayout(right)
+        right_l.addWidget(QtWidgets.QLabel("Clube Winamp (offline)"))
+        self.community_feed = QtWidgets.QListWidget()
+        right_l.addWidget(self.community_feed, 1)
+        self.post_edit = QtWidgets.QLineEdit(); self.post_edit.setPlaceholderText("Escreva algo…")
+        self.btn_post = QtWidgets.QPushButton("Postar")
+        post_row = QtWidgets.QHBoxLayout(); post_row.addWidget(self.post_edit, 1); post_row.addWidget(self.btn_post)
+        right_l.addLayout(post_row)
+
+        splitter.addWidget(left)
+        splitter.addWidget(mid)
+        splitter.addWidget(right)
+        splitter.setSizes([400, 360, 300])
+        layout.addWidget(splitter, 1)
+
+        # Visualizador
+        self.visualizer = VisualizerWidget()
+        layout.addWidget(self.visualizer)
+
+        # Controles de reprodução
+        controls = QtWidgets.QHBoxLayout()
+        self.btn_play = QtWidgets.QPushButton("▶")
+        self.btn_pause = QtWidgets.QPushButton("⏸")
+        self.btn_stop = QtWidgets.QPushButton("⏹")
+        self.slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.slider.setRange(0, 1000)
+        self.volume = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.volume.setRange(0, 100)
+        self.volume.setValue(80)
+        self.crossfade = QtWidgets.QDoubleSpinBox(); self.crossfade.setRange(0.0, 20.0); self.crossfade.setValue(6.0)
+        self.crossfade.setSuffix(" s crossfade")
+        self.btn_autodj = QtWidgets.QPushButton("Auto-DJ ON")
+        controls.addWidget(self.btn_play)
+        controls.addWidget(self.btn_pause)
+        controls.addWidget(self.btn_stop)
+        controls.addWidget(QtWidgets.QLabel("Posição"))
+        controls.addWidget(self.slider, 1)
+        controls.addWidget(QtWidgets.QLabel("Vol"))
+        controls.addWidget(self.volume)
+        controls.addWidget(self.crossfade)
+        controls.addWidget(self.btn_autodj)
+        layout.addLayout(controls)
+
+        self._refresh_library()
+        self._refresh_community()
+
+        # Menu simples
+        bar = self.menuBar()
+        m_file = bar.addMenu("Arquivo")
+        act_quit = m_file.addAction("Sair")
+        act_quit.triggered.connect(self.close)
+
+        m_tools = bar.addMenu("Ferramentas")
+        self.act_analyze = m_tools.addAction("Analisar BPM/Mood das Selecionadas")
+        self.act_smart = m_tools.addAction("Criar Playlist Inteligente…")
+
+    def _connect_signals(self):
+        self.btn_scan.clicked.connect(self._scan_folder)
+        self.btn_skin.clicked.connect(self._toggle_skin)
+        self.btn_plugins.clicked.connect(self._install_plugin)
+        self.search_edit.returnPressed.connect(self._search)
+        self.btn_post.clicked.connect(self._post)
+        self.btn_play.clicked.connect(self._play_selected)
+        self.btn_pause.clicked.connect(self.player.pause)
+        self.btn_stop.clicked.connect(self.player.stop)
+        self.slider.sliderReleased.connect(self._seek)
+        self.volume.valueChanged.connect(self.player.set_volume)
+        self.crossfade.valueChanged.connect(self.player.set_crossfade)
+        self.btn_autodj.clicked.connect(self._toggle_autodj)
+        self.act_analyze.triggered.connect(self._analyze_selected)
+        self.act_smart.triggered.connect(self._smart_dialog)
+        # Player signals
+        self.player.positionChanged.connect(self._on_pos)
+        self.player.trackChanged.connect(self._on_track)
+
+    # ------------- ux helpers -------------
+    def status(self, msg: str):
+        self.statusBar().showMessage(msg, 4000)
+
+    def apply_skin(self, mode: str):
+        if mode == "classic":
+            self.setStyleSheet(CLASSIC_QSS)
+            self._skin_mode = "classic"
+        else:
+            self.setStyleSheet(MODERN_QSS)
+            self._skin_mode = "modern"
+        self.status(f"Skin: {self._skin_mode}")
+
+    def _toggle_skin(self):
+        self.apply_skin("classic" if getattr(self, "_skin_mode", "modern") == "modern" else "modern")
+
+    def _refresh_library(self):
+        self.library_list.clear()
+        for t in self.library.tracks:
+            item = QtWidgets.QListWidgetItem(f"{t.artist} - {t.title} [{t.bpm or '?'} BPM | {t.mood or '?'}]")
+            item.setData(QtCore.Qt.UserRole, t)
+            self.library_list.addItem(item)
+
+    def _refresh_community(self):
+        self.community_feed.clear()
+        for p in sorted(self.community.data.get("posts", []), key=lambda x: x["ts"], reverse=True):
+            ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(p["ts"]))
+            self.community_feed.addItem(f"{p['author']} @ {ts}: {p['text']}")
+
+    # ------------- ações -------------
+    def _scan_folder(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Escolher pasta de música")
+        if not d:
+            return
+        n = self.library.scan_folder(d)
+        self.status(f"Adicionados {n} arquivos")
+        self._refresh_library()
+
+    def _install_plugin(self):
+        z, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Selecionar pacote de plugin (.zip ou .py)", filter="Plugins (*.zip *.py)")
+        if not z:
+            return
+        if z.endswith(".zip"):
+            self.plugins.install_from_zip(z)
+        elif z.endswith(".py"):
+            shutil.copy(z, PLUGINS_DIR)
+            self.plugins.load_all()
+        self.status("Plugins atualizados")
+
+    def _search(self):
+        q = self.search_edit.text().strip().lower()
+        self.results_list.clear()
+        # Local
+        for t in self.library.tracks:
+            if q in t.title.lower() or q in (t.artist or '').lower():
+                it = QtWidgets.QListWidgetItem(f"Local: {t.artist} - {t.title}")
+                it.setData(QtCore.Qt.UserRole, t)
+                self.results_list.addItem(it)
+        # Conectores (somente mock)
+        for c in self.connectors:
+            for r in c.search(q):
+                it = QtWidgets.QListWidgetItem(f"{c.name}: {r['title']}")
+                it.setData(QtCore.Qt.UserRole, r)
+                self.results_list.addItem(it)
+
+    def _post(self):
+        txt = self.post_edit.text().strip()
+        if not txt:
+            return
+        self.community.post("Você", txt)
+        self.post_edit.clear()
+        self._refresh_community()
+
+    def _play_selected(self):
+        items = self.library_list.selectedItems()
+        if not items:
+            items = self.results_list.selectedItems()
+        tracks = []
+        for it in items:
+            data = it.data(QtCore.Qt.UserRole)
+            if isinstance(data, Track):
+                tracks.append(data)
+        if tracks:
+            self.player.stop()
+            self.player.enqueue(tracks)
+            self.player.play()
+
+    def _seek(self):
+        val = self.slider.value()/1000.0
+        # obter duração
+        self.player.seek(val * 99999)  # melhorado com get_length; simplificado aqui
+
+    def _toggle_autodj(self):
+        self.player.auto_dj = not self.player.auto_dj
+        self.btn_autodj.setText("Auto-DJ ON" if self.player.auto_dj else "Auto-DJ OFF")
+
+    def _analyze_selected(self):
+        items = self.library_list.selectedItems()
+        if not items:
+            self.status("Selecione faixas na Biblioteca")
+            return
+        for it in items:
+            t: Track = it.data(QtCore.Qt.UserRole)
+            self.library.analyze_track_ai(t)
+            it.setText(f"{t.artist} - {t.title} [{t.bpm or '?'} BPM | {t.mood or '?'}]")
+        self.status("Análise concluída")
+
+    def _smart_dialog(self):
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Playlist Inteligente")
+        form = QtWidgets.QFormLayout(dlg)
+        bpm_min = QtWidgets.QSpinBox(); bpm_min.setRange(0, 300); bpm_min.setValue(0)
+        bpm_max = QtWidgets.QSpinBox(); bpm_max.setRange(0, 300); bpm_max.setValue(300)
+        mood = QtWidgets.QComboBox(); mood.addItems(["", "calmo", "animado", "energetico"])
+        year_min = QtWidgets.QSpinBox(); year_min.setRange(1900, 2100); year_min.setValue(1900)
+        year_max = QtWidgets.QSpinBox(); year_max.setRange(1900, 2100); year_max.setValue(2100)
+        form.addRow("BPM mínimo", bpm_min)
+        form.addRow("BPM máximo", bpm_max)
+        form.addRow("Humor", mood)
+        form.addRow("Ano mínimo", year_min)
+        form.addRow("Ano máximo", year_max)
+        btns = QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+        box = QtWidgets.QDialogButtonBox(btns)
+        form.addRow(box)
+        box.accepted.connect(dlg.accept)
+        box.rejected.connect(dlg.reject)
+        if dlg.exec() == QtWidgets.QDialog.Accepted:
+            tracks = self.library.smart_playlist(
+                bpm_min=bpm_min.value(), bpm_max=bpm_max.value(),
+                mood=(mood.currentText() or None),
+                year_min=year_min.value(), year_max=year_max.value()
+            )
+            self.player.stop(); self.player.enqueue(tracks); self.player.play()
+            self.status(f"Playlist inteligente: {len(tracks)} faixas")
+
+    def _on_pos(self, sec: float):
+        # atualizar slider (aproximação)
+        pos = int((sec % 1000)/1000 * 1000)
+        self.slider.blockSignals(True)
+        self.slider.setValue(pos)
+        self.slider.blockSignals(False)
+
+    def _on_track(self, t: Track):
+        self.visualizer.boost()
+        self.status(f"Tocando: {t.artist} - {t.title}")
+
+# ---------------------------
+# Execução
+# ---------------------------
+def main():
+    app = QtWidgets.QApplication(sys.argv)
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
+
+if __name__ == "__main__":
+    main()
